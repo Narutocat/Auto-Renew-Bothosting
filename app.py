@@ -300,8 +300,37 @@ def format_countdown(countdown_str: str) -> str:
     except:
         return countdown_str
 
+# 中文界面识别 (bot-hosting.net 中文账单页): 冷却倒计时 / 可续期按钮 / 到期日期
+CN_COOLDOWN_RE = r"(\d{1,2}:\d{2}:\d{2})\s*后可续期"
+CN_EXPIRY_RE = r"(\d{4})年(\d{1,2})月(\d{1,2})日\s*到期"
+
+def extract_countdown(text):
+    # 返回 (倒计时 HH:MM:SS 或 None, 是否冷却中); 同时识别英文与中文冷却文案
+    if not text:
+        return None, False
+    match = re.search(r"(?:Renew in|Renewal cooldown)\s+(\d{1,2}:\d{2}:\d{2})", text, re.I)
+    if match:
+        return match.group(1), True
+    match = re.search(CN_COOLDOWN_RE, text)
+    if match:
+        return match.group(1), True
+    if re.search(r"后可续期", text):
+        return None, True
+    return None, False
+
+def is_renew_button_text(text):
+    # 可点击续期文案: 英文 Renew 或中文含续期 (立即续期/续期/手动续期), 但排除冷却文案
+    if not text or "后可续期" in text:
+        return False
+    if re.search(r"Renew in|Renewal cooldown", text, re.I):
+        return False
+    return "Renew" in text or "续期" in text
+
 # 归一化日期为 YYYY/MM/DD
 def normalize_date(date_str: str) -> str:
+    cn_match = re.search(CN_EXPIRY_RE, date_str or "")
+    if cn_match:
+        return f"{cn_match.group(1)}/{int(cn_match.group(2)):02d}/{int(cn_match.group(3)):02d}"
     parts = date_str.split('/')
     if len(parts) == 3:
         if len(parts[2]) == 4:   # MM/DD/YYYY
@@ -315,6 +344,9 @@ DATE_RE = r"(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4})"
 # 获取过期日期
 DATE_RE = r"(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})"
 def extract_expiry_date(page_source: str) -> str:
+    cn_match = re.search(CN_EXPIRY_RE, page_source or "")
+    if cn_match:
+        return f"{cn_match.group(1)}/{int(cn_match.group(2)):02d}/{int(cn_match.group(3)):02d}"
     patterns = [
         r"[Ee]xpires\s*[:\-]?\s*" + DATE_RE,   # 优先匹配包含 "Expires" 的
         DATE_RE,                                # 兜底匹配
@@ -333,7 +365,11 @@ def get_expiry_from_dom(sb) -> str:
     for selector in ['span.st-meta', '.st-meta', '[class*="st-meta"]']:
         try:
             if sb.is_element_present(selector):
-                match = re.search(DATE_RE, sb.get_text(selector))
+                dom_text = sb.get_text(selector) or ""
+                cn_match = re.search(CN_EXPIRY_RE, dom_text)
+                if cn_match:
+                    return f"{cn_match.group(1)}/{int(cn_match.group(2)):02d}/{int(cn_match.group(3)):02d}"
+                match = re.search(DATE_RE, dom_text)
                 if match:
                     return normalize_date(match.group(1))
         except Exception:
@@ -434,23 +470,41 @@ def main():
         # 寻找外部续期按钮
         outer_renew_selector = None
         countdown_text = None
+        is_cooldown = False
         possible_selectors = [
             'type:button("Renew free plan")',
             'button:contains("Renew free plan")',
+            'button:contains("续期")',
+            'a:contains("续期")',
             '[class*="btn btn-primary btn-sm"]',
         ]
 
         for selector in possible_selectors:
             try:
                 if sb.is_element_visible(selector):
-                    button_text = sb.get_text(selector)
-                    # "Renew in HH:MM:SS" / "Renewal cooldown HH:MM:SS" 都表示冷却中, 时间为距可续期的剩余时长
-                    match = re.search(r"(?:Renew in|Renewal cooldown)\s+(\d{1,2}:\d{2}:\d{2})", button_text, re.I)
-                    if match:
-                        countdown_text = match.group(1)
-                        print(f"⏳ 续期冷却中, 未到续期时间: '{button_text}'")
+                    button_text = (sb.get_text(selector) or "").strip()
+                    # 英文 Renew in / Renewal cooldown 与中文 HH:MM:SS 后可续期都表示冷却中
+                    found_countdown, found_cooldown = extract_countdown(button_text)
+                    if found_cooldown:
+                        is_cooldown = True
+                        countdown_text = found_countdown
+                        if countdown_text:
+                            print(f"⏳ 续期冷却中, 未到续期时间: '{button_text}' (倒计时 {countdown_text})")
+                        else:
+                            print(f"⏳ 续期冷却中, 未到续期时间: '{button_text}'")
                         break
-                    elif "Renew" in button_text:
+                    elif is_renew_button_text(button_text):
+                        # 含续期/Renew 但已禁用的按钮不点击, 按冷却中处理
+                        try:
+                            disabled_attr = sb.get_attribute(selector, "disabled")
+                            aria_disabled = sb.get_attribute(selector, "aria-disabled")
+                        except Exception:
+                            disabled_attr = None
+                            aria_disabled = None
+                        if (disabled_attr and disabled_attr != "false") or aria_disabled == "true":
+                            is_cooldown = True
+                            print(f"⏳ 续期按钮已禁用, 不点击: '{button_text}'")
+                            break
                         outer_renew_selector = selector
                         print(f"✅ 续期按钮可用: '{button_text}'")
                         break
@@ -497,7 +551,11 @@ def main():
             modal_button_clicked = False
             try:
                 selector = 'div[role="dialog"] button.btn-primary' 
-                sb.click(selector, timeout=8)
+                try:
+                    sb.click(selector, timeout=8)
+                except Exception:
+                    # 中文弹窗按钮文案兜底: 含续期的按钮
+                    sb.click('div[role="dialog"] button:contains("续期")', timeout=8)
                 modal_button_clicked = True
                 print("✅ 已点击续期按钮")
             except Exception as e:
@@ -515,9 +573,8 @@ def main():
             except Exception:
                 new_page_text = sb.get_page_source()
             new_expiry = get_expiry_from_dom(sb) or extract_expiry_date(new_page_text)
-            new_match = re.search(r"(?:Renewal cooldown|Renew in)\s+(\d{1,2}:\d{2}:\d{2})", new_page_text)
-            if new_match:
-                new_countdown = new_match.group(1)
+            new_countdown, new_is_cooldown = extract_countdown(new_page_text)
+            if new_is_cooldown and new_countdown:
                 print(f"✅ 续期成功！新的倒计时: {new_countdown}")
                 if new_expiry:
                     print(f"📅 新的到期日期: {new_expiry}")
@@ -549,9 +606,9 @@ def main():
                     )
 
         else:
-            if countdown_text:
-                friendly = format_countdown(countdown_text)
-                print(f"⏳ 未到续期时间，倒计时: {countdown_text} ({friendly})")
+            if countdown_text or is_cooldown:
+                friendly = format_countdown(countdown_text) if countdown_text else "未知"
+                print(f"⏳ 未到续期时间，倒计时: {countdown_text or '后可续期'} ({friendly})")
                 send_telegram_message(
                     format_notification(
                         "⏳ 未到续期时间",
