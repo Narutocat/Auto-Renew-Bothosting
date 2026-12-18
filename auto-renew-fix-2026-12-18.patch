@@ -1,0 +1,250 @@
+diff --git a/.github/workflows/renew.yml b/.github/workflows/renew.yml
+index 16f9010..119ed71 100644
+--- a/.github/workflows/renew.yml
++++ b/.github/workflows/renew.yml
+@@ -2,7 +2,7 @@ name: Auto Renew Bot-hosting
+ 
+ on:
+   schedule:
+-    - cron: '00 22 */2 * *' # 每天UTC 1点 (北京时间9点, 一般都会推迟),自行根据服务到期时间调整
++    - cron: '00 22 * * *' # 每天UTC 22点 (北京时间次日6点, GitHub 常推迟数小时); 冷却约24h/到期4天, 每日跑保证失败次日可重试
+   workflow_dispatch:
+ 
+ jobs:
+diff --git a/app.py b/app.py
+index 65d3ee3..c1fce4f 100644
+--- a/app.py
++++ b/app.py
+@@ -376,6 +376,53 @@ def get_expiry_from_dom(sb) -> str:
+             pass
+     return None
+ 
++
++# 弹窗续期按钮定位 (不依赖 role=dialog / btn-primary 等易变结构):
++# 可见按钮中含续期/Renew、排除冷却文案, 优先"续期 4 天"字样, 返回文案与禁用状态
++MODAL_BTN_JS = """
++var btns = Array.prototype.slice.call(document.querySelectorAll('button, a[role="button"]'));
++var cands = btns.filter(function(b){
++    var t = (b.innerText || b.textContent || '').trim();
++    if (!t || t.indexOf('后可续期') >= 0 || /Renew in|cooldown/i.test(t)) return false;
++    if (t.indexOf('续期') < 0 && !/Renew/i.test(t)) return false;
++    var r = b.getBoundingClientRect();
++    return r.width > 0 && r.height > 0;
++});
++if (!cands.length) return null;
++cands.sort(function(a, b){
++    var ta = a.innerText || '', tb = b.innerText || '';
++    var sa = (/4\\s*(天|days)/.test(ta) ? 2 : 0) + (a.closest('[role="dialog"], dialog, .modal') ? 1 : 0);
++    var sb2 = (/4\\s*(天|days)/.test(tb) ? 2 : 0) + (b.closest('[role="dialog"], dialog, .modal') ? 1 : 0);
++    return sb2 - sa;
++});
++var b = cands[0];
++return {text: (b.innerText || '').trim(),
++        disabled: !!(b.disabled || b.getAttribute('aria-disabled') === 'true'
++                     || /disabled/.test(b.className || ''))};
++"""
++CLICK_MODAL_BTN_JS = """
++var btns = Array.prototype.slice.call(document.querySelectorAll('button, a[role="button"]'));
++var cands = btns.filter(function(b){
++    var t = (b.innerText || b.textContent || '').trim();
++    if (!t || t.indexOf('后可续期') >= 0 || /Renew in|cooldown/i.test(t)) return false;
++    if (t.indexOf('续期') < 0 && !/Renew/i.test(t)) return false;
++    var r = b.getBoundingClientRect();
++    return r.width > 0 && r.height > 0 && !b.disabled;
++});
++if (!cands.length) return '';
++cands.sort(function(a, b){
++    var ta = a.innerText || '', tb = b.innerText || '';
++    return (/4\\s*(天|days)/.test(tb) ? 1 : 0) - (/4\\s*(天|days)/.test(ta) ? 1 : 0);
++});
++cands[0].scrollIntoView({block: 'center'});
++cands[0].click();
++return (cands[0].innerText || '').trim();
++"""
++
++def modal_renew_button(sb):
++    info = js(sb, MODAL_BTN_JS, None)
++    return info if isinstance(info, dict) else None
++
+ # 主流程
+ def main():
+     print("#" * 25)
+@@ -453,7 +500,7 @@ def main():
+ 
+         if not login_ok:
+             send_telegram_message(format_notification("❌ 登录失败", error="Password 登录失败"))
+-            return
++            return 1
+ 
+         # 提取当前到期日期
+         sb.sleep(3)
+@@ -521,89 +568,89 @@ def main():
+             except Exception as e:
+                 print(f"❌ 点击外部按钮失败: {e}")
+                 send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错"))
+-                return
+-
+-            # 处理弹窗中的 Turnstile
+-            turnstile_passed = True  # 未检测到 Turnstile 时视为无需验证
+-            if wait_turnstile_present(sb):
+-                turnstile_passed = handle_turnstile(sb)
+-                if not turnstile_passed:
+-                    print("❌ Turnstile 验证失败，尝试兜底点击...")
+-                    try:
+-                        sb.cdp.click_captcha()  # 再次尝试点击 Turnstile 验证
+-                        sb.sleep(4)
+-                        turnstile_passed = bool(turnstile_token(sb))
+-                    except Exception as e:
+-                        print(f"⚠️ 兜底点击失败: {e}")
+-                    # sb.save_screenshot("turnstile_failed.png")
+-            else:
+-                print("ℹ️ 未检测到 Turnstile")
+-
+-            if not turnstile_passed:
+-                print("❌ Turnstile 验证最终未通过，脚本退出")
+-                send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过"))
+-                return
+-
+-            # 点击续期按钮
+-            print("⏳ 等待续期按钮可用并点击...")
+-            time.sleep(5) 
+-
+-            modal_button_clicked = False
+-            try:
+-                selector = 'div[role="dialog"] button.btn-primary' 
++                return 1
++
++            # 弹窗续期: 以"续期按钮是否可点击"为地面真相, 不再假设未检测到 Turnstile = 已通过
++            # (旧逻辑: Turnstile 未检出时默认通过 -> 点禁用按钮无效果 -> 到期日不变且运行仍报 Success)
++            btn = None
++            deadline = time.time() + 30
++            while time.time() < deadline:
++                btn = modal_renew_button(sb)
++                if btn:
++                    break
++                sb.sleep(2)
++            if not btn:
++                print("❌ 点击外部按钮后未找到弹窗续期按钮")
++                diag_turnstile_dom(sb)
++                send_telegram_message(format_notification("❌ 续期失败", error="未找到弹窗续期按钮，请手动续期",
++                                                          expiry_date=current_expiry or "（未获取到）"))
++                return 1
++            print(f"🔘 弹窗续期按钮: '{btn['text']}' disabled={btn['disabled']}")
++
++            if btn['disabled']:
++                if wait_turnstile_present(sb, timeout=20):
++                    if not handle_turnstile(sb):
++                        try:
++                            sb.cdp.click_captcha()
++                            sb.sleep(4)
++                        except Exception as e:
++                            print(f"⚠️ 兜底点击失败: {e}")
++                else:
++                    print("⚠️ 按钮禁用但未检测到 Turnstile 组件")
++                # 等按钮变可点击 (验证通过的唯一可靠信号), 最多 60 秒
++                deadline = time.time() + 60
++                while time.time() < deadline:
++                    btn = modal_renew_button(sb)
++                    if btn and not btn['disabled']:
++                        break
++                    sb.sleep(2)
++            if not btn or btn['disabled']:
++                print("❌ 续期按钮始终禁用 (Turnstile 未通过), 脚本退出")
++                send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过，请手动续期",
++                                                          expiry_date=current_expiry or "（未获取到）"))
++                return 1
++
++            clicked_text = js(sb, CLICK_MODAL_BTN_JS, "")
++            if not clicked_text:
++                print("❌ 续期按钮点击失败")
++                send_telegram_message(format_notification("❌ 续期失败", error="续期按钮点击失败，请手动续期",
++                                                          expiry_date=current_expiry or "（未获取到）"))
++                return 1
++            print(f"✅ 已点击续期按钮: '{clicked_text}'")
++
++            # 先等成功提示/冷却文案出现, 再刷新核对到期日
++            renewed = False
++            deadline = time.time() + 20
++            while time.time() < deadline:
+                 try:
+-                    sb.click(selector, timeout=8)
++                    txt = sb.get_page_text()
+                 except Exception:
+-                    # 中文弹窗按钮文案兜底: 含续期的按钮
+-                    sb.click('div[role="dialog"] button:contains("续期")', timeout=8)
+-                modal_button_clicked = True
+-                print("✅ 已点击续期按钮")
+-            except Exception as e:
+-                print(f"续期按钮点击失败: {e}")
+-
+-            sb.sleep(5)
++                    txt = ""
++                if "已续期" in txt or extract_countdown(txt)[1]:
++                    renewed = True
++                    break
++                sb.sleep(2)
+             sb.refresh()
+-            print("⏳ 等待新的过期时间...")
+             sb.wait_for_ready_state_complete()
+             sb.sleep(3)
+-
+-            # 提取新的到期日期和倒计时
+             try:
+                 new_page_text = sb.get_page_text() + "\n" + sb.get_page_source()
+             except Exception:
+                 new_page_text = sb.get_page_source()
+             new_expiry = get_expiry_from_dom(sb) or extract_expiry_date(new_page_text)
+             new_countdown, new_is_cooldown = extract_countdown(new_page_text)
+-            if new_is_cooldown and new_countdown:
+-                print(f"✅ 续期成功！新的倒计时: {new_countdown}")
+-                if new_expiry:
+-                    print(f"📅 新的到期日期: {new_expiry}")
+-                send_telegram_message(
+-                    format_notification(
+-                        "✅ 续期成功",
+-                        extra=f"⏱️ 可续期时间: {format_countdown(new_countdown)}后",
+-                        expiry_date=new_expiry or "（未获取到）"
+-                    )
+-                )
++            if renewed or new_is_cooldown or (new_expiry and new_expiry != current_expiry):
++                print(f"✅ 续期成功, 新到期日期: {new_expiry}, 冷却倒计时: {new_countdown}")
++                send_telegram_message(format_notification(
++                    "✅ 续期成功",
++                    extra=f"⏱️ 可续期时间: {format_countdown(new_countdown)}后" if new_countdown else "到期日期已更新",
++                    expiry_date=new_expiry or "（未获取到）"))
+             else:
+-                if new_expiry and new_expiry != current_expiry:
+-                    print(f"✅ 续期成功，到期日期已更新为: {new_expiry}")
+-                    send_telegram_message(
+-                        format_notification(
+-                            "✅ 续期成功",
+-                            extra="到期日期已更新",
+-                            expiry_date=new_expiry
+-                        )
+-                    )
+-                else:
+-                    print("⚠️ 续期结果未知，到期日期未变化，请手动检查")
+-                    send_telegram_message(
+-                        format_notification(
+-                            "⚠️ 续期可能未成功",
+-                            extra="请登录后台检查",
+-                            expiry_date=current_expiry or "（未获取到）"
+-                        )
+-                    )
++                print("⚠️ 续期结果未知，到期日期未变化，请手动检查")
++                send_telegram_message(format_notification(
++                    "⚠️ 续期可能未成功", extra="请登录后台手动续期",
++                    expiry_date=current_expiry or "（未获取到）"))
++                return 1
+ 
+         else:
+             if countdown_text or is_cooldown:
+@@ -627,6 +674,7 @@ def main():
+                 )
+ 
+         print("🏁 脚本执行完毕")
++        return 0
+ 
+ if __name__ == "__main__":
+-    main()
++    sys.exit(main())
